@@ -1,0 +1,307 @@
+# Update these paths to your local model files
+stt:
+  model_path: models/deepspeech/deepspeech-0.9.3-models.pbmm
+  scorer_path: models/deepspeech/deepspeech-0.9.3-models.scorer
+  sample_rate: 16000        # DeepSpeech default
+  chunk_ms: 1000            # 1-second streaming chunks
+
+tts:
+  rate: 180                 # words per minute
+  volume: 1.0               # 0.0 - 1.0
+  voice_preference: ""      # leave empty to use default voice
+
+audio:
+  device_index: null        # set to an integer to pick a specific mic
+  use_pyaudio: false        # set true to force PyAudio, false uses sounddevice
+  channels: 1
+  dtype: int16
+  blocksize: 4096
+import os
+import sys
+import queue
+import time
+import json
+import threading
+
+import numpy as np
+
+# Config
+try:
+    import yaml
+except ImportError:
+    print("Missing yaml; install with `pip install PyYAML`")
+    sys.exit(1)
+
+# STT
+try:
+    from deepspeech import Model as DSModel
+except ImportError:
+    print("Missing DeepSpeech; install with `pip install deepspeech==0.9.3`")
+    sys.exit(1)
+
+# Audio input (choose sounddevice or pyaudio)
+USE_PYAUDIO = False
+try:
+    import sounddevice as sd
+except Exception:
+    sd = None
+try:
+    import pyaudio
+except Exception:
+    pyaudio = None
+
+# TTS
+try:
+    import pyttsx3
+except ImportError:
+    print("Missing pyttsx3; install with `pip install pyttsx3`")
+    sys.exit(1)
+
+
+def load_config(path="config.yaml"):
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+class VoiceBridge:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.sample_rate = int(cfg["stt"]["sample_rate"])
+        self.chunk_ms = int(cfg["stt"]["chunk_ms"])
+
+        # Load DeepSpeech model
+        model_path = cfg["stt"]["model_path"]
+        scorer_path = cfg["stt"]["scorer_path"]
+
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(f"DeepSpeech model not found: {model_path}")
+        self.ds_model = DSModel(model_path)
+
+        if scorer_path and os.path.isfile(scorer_path):
+            self.ds_model.enableExternalScorer(scorer_path)
+
+        # Init TTS
+        self.tts = pyttsx3.init()
+        self.tts.setProperty("rate", int(cfg["tts"]["rate"]))
+        self.tts.setProperty("volume", float(cfg["tts"]["volume"]))
+        if cfg["tts"]["voice_preference"]:
+            voices = self.tts.getProperty("voices")
+            for v in voices:
+                if cfg["tts"]["voice_preference"].lower() in (v.id.lower(), v.name.lower()):
+                    self.tts.setProperty("voice", v.id)
+                    break
+
+        # Audio queue for streaming STT
+        self.audio_q = queue.Queue()
+        self.stop_event = threading.Event()
+
+        # Input backend selection
+        global USE_PYAUDIO
+        USE_PYAUDIO = bool(cfg["audio"]["use_pyaudio"]) or (sd is None and pyaudio is not None)
+
+        self.device_index = cfg["audio"]["device_index"]
+        self.channels = int(cfg["audio"]["channels"])
+        self.blocksize = int(cfg["audio"]["blocksize"])
+
+        self.stream = None
+        self.stt_thread = None
+        self.stt_active = False
+
+    def start_mic(self):
+        if USE_PYAUDIO:
+            if pyaudio is None:
+                raise RuntimeError("PyAudio not available.")
+            pa = pyaudio.PyAudio()
+            stream = pa.open(
+                format=pyaudio.paInt16,
+                channels=self.channels,
+                rate=self.sample_rate,
+                input=True,
+                input_device_index=self.device_index,
+                frames_per_buffer=self.blocksize,
+            )
+
+            def read_loop():
+                while not self.stop_event.is_set():
+                    data = stream.read(self.blocksize, exception_on_overflow=False)
+                    np_data = np.frombuffer(data, dtype=np.int16)
+                    self.audio_q.put(np_data)
+
+            self.stream = (pa, stream)
+            threading.Thread(target=read_loop, daemon=True).start()
+        else:
+            if sd is None:
+                raise RuntimeError("sounddevice not available.")
+            stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                channels=self.channels,
+                dtype="int16",
+                blocksize=self.blocksize,
+                device=self.device_index,
+                callback=self._sd_callback,
+            )
+            stream.start()
+            self.stream = stream
+
+    def _sd_callback(self, indata, frames, time_info, status):
+        if status:
+            print("Audio status:", status)
+        self.audio_q.put(indata.copy().flatten())
+
+    def stop_mic(self):
+        if USE_PYAUDIO and self.stream is not None:
+            pa, st = self.stream
+            try:
+                st.stop_stream()
+                st.close()
+            except Exception:
+                pass
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+        elif self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+        self.stream = None
+
+    def speak(self, text):
+        if not text:
+            return
+        self.tts.say(text)
+        self.tts.runAndWait()
+
+    def start_stt(self):
+        if self.stt_active:
+            print("STT already running.")
+            return
+        self.stt_active = True
+        self.stop_event.clear()
+        self.start_mic()
+
+        # Stream context for DeepSpeech
+        ds_stream = self.ds_model.createStream()
+
+        def stt_loop():
+            print("Listening... Press Ctrl+C to stop.")
+            chunk_samples = int(self.sample_rate * (self.chunk_ms / 1000.0))
+            buf = np.array([], dtype=np.int16)
+
+            last_partial = ""
+            while not self.stop_event.is_set():
+                try:
+                    data = self.audio_q.get(timeout=0.1)
+                    buf = np.concatenate([buf, data])
+                    while len(buf) >= chunk_samples:
+                        feed = buf[:chunk_samples]
+                        buf = buf[chunk_samples:]
+                        ds_stream.feedAudioContent(feed)
+                        partial = ds_stream.intermediateDecode()
+                        if partial and partial != last_partial:
+                            print(f"[partial] {partial}")
+                            last_partial = partial
+                except queue.Empty:
+                    continue
+
+            # Finalize
+            final_text = ds_stream.finishStream()
+            if final_text:
+                print(f"[final] {final_text}")
+            else:
+                print("[final] (no speech detected)")
+
+        self.stt_thread = threading.Thread(target=stt_loop, daemon=True)
+        self.stt_thread.start()
+
+    def stop_stt(self):
+        if not self.stt_active:
+            return
+        self.stop_event.set()
+        self.stop_mic()
+        if self.stt_thread:
+            self.stt_thread.join(timeout=2.0)
+        self.stt_thread = None
+        self.stt_active = False
+
+    def interactive_cli(self):
+        print("VoiceBridge CLI")
+        print("Commands:")
+        print("  1) listen   - start speech-to-text")
+        print("  2) stop     - stop listening")
+        print("  3) say TEXT - text-to-speech (e.g., say hello world)")
+        print("  4) exit     - quit")
+        print()
+
+        while True:
+            try:
+                cmd = input("> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                cmd = "exit"
+
+            if cmd == "listen":
+                try:
+                    self.start_stt()
+                except Exception as e:
+                    print("STT error:", e)
+
+            elif cmd == "stop":
+                self.stop_stt()
+
+            elif cmd.startswith("say "):
+                text = cmd[4:].strip()
+                self.speak(text)
+
+            elif cmd == "exit":
+                self.stop_stt()
+                break
+
+            elif cmd == "":
+                continue
+
+            else:
+                print("Unknown command. Use: listen | stop | say TEXT | exit")
+
+
+def main():
+    cfg = load_config()
+    app = VoiceBridge(cfg)
+    try:
+        app.interactive_cli()
+    finally:
+        app.stop_stt()
+
+
+if __name__ == "__main__":
+    main()
+# VoiceBridge (On-device STT/TTS for Arm)
+
+Local speech-to-text (DeepSpeech) and text-to-speech (pyttsx3). Runs on Arm-based Android (via Termux) or Linux.
+
+## Setup
+
+1. Ensure Python 3.9+ on your Arm device (Android/Termux or Linux).
+2. `git clone https://github.com/yourname/voicebridge && cd voicebridge`
+3. `pip install -r requirements.txt`
+4. Download DeepSpeech 0.9.3 model and scorer:
+   - Model: `deepspeech-0.9.3-models.pbmm`
+   - Scorer: `deepspeech-0.9.3-models.scorer`
+5. Place them at `models/deepspeech/` and update `config.yaml` if needed.
+
+## Run
+
+- `python app.py`
+- CLI:
+  - `listen` to start STT
+  - `stop` to stop STT
+  - `say hello` for TTS
+  - `exit` to quit
+
+## Notes
+
+- Use small/quantized models for performance on Arm.
+- For mic issues:
+  - Set `use_pyaudio: true` in `config.yaml` to force PyAudio backend.
+  - Set `device_index` to your microphone 
